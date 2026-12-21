@@ -205,8 +205,7 @@ class RpcStreamingTests(unittest.IsolatedAsyncioTestCase):
                 await server.wait_closed()
 
 
-if __name__ == "__main__":
-    unittest.main()
+
 
 
     async def test_client_retries_transient_reset_before_hello_ack(self) -> None:
@@ -289,3 +288,6 @@ if __name__ == "__main__":
                 await client.close()
                 server.close()
                 await server.wait_closed()
+
+if __name__ == "__main__":
+    unittest.main()
