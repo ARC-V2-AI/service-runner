@@ -339,3 +339,17 @@ This separation allows ARC services to live in independent repositories and be i
 
 > ARC V2 does not currently have a finalized open-source license. Until a `LICENSE` file is added, this repository should be treated as **all rights reserved**.
 # service-runner
+
+
+## Communication handshake recovery
+
+The service-side client retries transient broker failures during the initial Hello /
+HelloAck exchange up to three times with short exponential backoff. Connection resets,
+EOF before acknowledgement and a broker that is still starting are considered
+transient. An explicit negative HelloAck (for example, an incompatible protocol
+version or duplicate service registration) raises `HandshakeRejectedError` and is
+not retried.
+
+This retry is limited to the handshake. RPC calls and event publications are not
+automatically replayed after a disconnect because their delivery outcome may be
+unknown; blindly retrying them could duplicate non-idempotent operations.
