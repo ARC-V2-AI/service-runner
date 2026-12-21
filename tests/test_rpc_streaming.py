@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from arc_service.communication import (
     CommunicationClient,
+    HandshakeRejectedError,
     RemoteCallError,
     discover_bindings,
     rpc_stream,
@@ -203,6 +204,90 @@ class RpcStreamingTests(unittest.IsolatedAsyncioTestCase):
                 server.close()
                 await server.wait_closed()
 
+
+
+
+
+    async def test_client_retries_transient_reset_before_hello_ack(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            socket_path = str(Path(tmp) / "broker.sock")
+            attempts = 0
+
+            async def broker(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+                nonlocal attempts
+                attempts += 1
+                try:
+                    hello = json.loads(await reader.readline())
+                    self.assertEqual(hello["type"], "hello")
+                    if attempts == 1:
+                        # Simulate the broker dropping a newly accepted socket
+                        # before acknowledging the service registration.
+                        writer.transport.abort()
+                        return
+                    writer.write(frame({
+                        "type": "hello_ack",
+                        "ok": True,
+                        "protocol_version": 1,
+                    }))
+                    await writer.drain()
+                    await reader.read()
+                finally:
+                    if attempts > 1:
+                        writer.close()
+                        try:
+                            await writer.wait_closed()
+                        except (ConnectionError, OSError):
+                            pass
+
+            server = await asyncio.start_unix_server(broker, path=socket_path)
+            client = CommunicationClient("retrying-service", socket_path=socket_path)
+            try:
+                await client.connect(timeout=1.0, max_attempts=3)
+                self.assertEqual(attempts, 2)
+                self.assertIsNotNone(client._writer)
+                self.assertFalse(client._closed)
+            finally:
+                await client.close()
+                server.close()
+                await server.wait_closed()
+
+    async def test_explicit_handshake_rejection_is_not_retried(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            socket_path = str(Path(tmp) / "broker.sock")
+            attempts = 0
+
+            async def broker(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+                nonlocal attempts
+                attempts += 1
+                try:
+                    hello = json.loads(await reader.readline())
+                    self.assertEqual(hello["type"], "hello")
+                    writer.write(frame({
+                        "type": "hello_ack",
+                        "ok": False,
+                        "error": "protocol version mismatch",
+                        "protocol_version": 1,
+                    }))
+                    await writer.drain()
+                finally:
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except (ConnectionError, OSError):
+                        pass
+
+            server = await asyncio.start_unix_server(broker, path=socket_path)
+            client = CommunicationClient("rejected-service", socket_path=socket_path)
+            try:
+                with self.assertRaisesRegex(
+                    HandshakeRejectedError, "protocol version mismatch"
+                ):
+                    await client.connect(timeout=1.0, max_attempts=4)
+                self.assertEqual(attempts, 1)
+            finally:
+                await client.close()
+                server.close()
+                await server.wait_closed()
 
 if __name__ == "__main__":
     unittest.main()
