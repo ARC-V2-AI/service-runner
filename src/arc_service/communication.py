@@ -62,6 +62,10 @@ class CommunicationUnavailableError(CommunicationError):
     """The ARC communication broker is not connected or unavailable."""
 
 
+class HandshakeRejectedError(CommunicationError):
+    """The broker explicitly rejected the service Hello; retrying will not help."""
+
+
 class ServiceUnavailableError(CommunicationError):
     """The requested service is not currently connected to the broker."""
 
@@ -618,45 +622,103 @@ class CommunicationClient:
         self._closed = False
         self._activated = False
 
-    async def connect(self, *, timeout: float = DEFAULT_CALL_TIMEOUT) -> None:
-        if self._writer is not None:
-            return
-        self._closed = False
-        loop = asyncio.get_running_loop()
-        self._hello_future = loop.create_future()
-        try:
-            self._reader, self._writer = await asyncio.wait_for(
-                asyncio.open_unix_connection(
-                    self.socket_path,
-                    limit=MAX_FRAME_BYTES,
-                ),
-                timeout=timeout,
-            )
-        except (OSError, TimeoutError) as exc:
-            raise CommunicationUnavailableError(
-                f"Could not connect to ARC communication socket {self.socket_path!r}: {exc}"
-            ) from exc
+    async def connect(
+        self,
+        *,
+        timeout: float = DEFAULT_CALL_TIMEOUT,
+        max_attempts: int = 3,
+    ) -> None:
+        """Connect to the broker, retrying only transient failures before HelloAck.
 
-        self._reader_task = asyncio.create_task(
-            self._read_loop(),
-            name=f"arc-communication-reader:{self.service_id}",
-        )
-        try:
-            await self._send(
-                Hello(
-                    service_id=self.service_id,
-                    rpc_methods=sorted(set(self.rpc_bindings) | set(self.stream_bindings)),
-                    subscriptions=sorted(self.event_bindings),
+        An explicit negative HelloAck is a protocol/registration rejection and is
+        never retried. EOF, socket resets and a broker that is still starting are
+        retried with short bounded backoff.
+        """
+        if timeout <= 0:
+            raise ValueError("timeout must be greater than zero")
+        if not 1 <= max_attempts <= 5:
+            raise ValueError("max_attempts must be between 1 and 5")
+        if (
+            self._writer is not None
+            and not self._writer.is_closing()
+            and self._reader_task is not None
+            and not self._reader_task.done()
+        ):
+            return
+
+        last_error: BaseException | None = None
+        for attempt in range(1, max_attempts + 1):
+            self._closed = False
+            loop = asyncio.get_running_loop()
+            self._hello_future = loop.create_future()
+            try:
+                self._reader, self._writer = await asyncio.wait_for(
+                    asyncio.open_unix_connection(
+                        self.socket_path,
+                        limit=MAX_FRAME_BYTES,
+                    ),
+                    timeout=timeout,
                 )
-            )
-            ack = await asyncio.wait_for(self._hello_future, timeout=timeout)
-            if not ack.get("ok"):
-                raise CommunicationUnavailableError(
-                    ack.get("error") or "ARC communication handshake failed"
+                self.logger.debug(
+                    "Connected to ARC communication socket; sending Hello (attempt %d/%d)",
+                    attempt,
+                    max_attempts,
                 )
-        except BaseException:
-            await self.close()
-            raise
+                self._reader_task = asyncio.create_task(
+                    self._read_loop(),
+                    name=f"arc-communication-reader:{self.service_id}",
+                )
+                await self._send(
+                    Hello(
+                        service_id=self.service_id,
+                        rpc_methods=sorted(set(self.rpc_bindings) | set(self.stream_bindings)),
+                        subscriptions=sorted(self.event_bindings),
+                    )
+                )
+                try:
+                    ack = await asyncio.wait_for(self._hello_future, timeout=timeout)
+                except TimeoutError as exc:
+                    raise CommunicationUnavailableError(
+                        f"Timed out waiting for broker HelloAck after {timeout:.2f}s"
+                    ) from exc
+                if not ack.get("ok"):
+                    raise HandshakeRejectedError(
+                        ack.get("error") or "ARC communication handshake was rejected"
+                    )
+                self.logger.debug(
+                    "ARC communication handshake accepted for service %s",
+                    self.service_id,
+                )
+                return
+            except HandshakeRejectedError:
+                await self.close()
+                raise
+            except asyncio.CancelledError:
+                await self.close()
+                raise
+            except (CommunicationUnavailableError, OSError, TimeoutError) as exc:
+                last_error = exc
+                await self.close()
+                if attempt >= max_attempts:
+                    break
+                delay = min(0.1 * (2 ** (attempt - 1)), 0.8)
+                self.logger.warning(
+                    "ARC communication handshake attempt %d/%d failed for %s: %s; retrying in %.2fs",
+                    attempt,
+                    max_attempts,
+                    self.service_id,
+                    str(exc)[:240],
+                    delay,
+                )
+                await asyncio.sleep(delay)
+            except BaseException:
+                await self.close()
+                raise
+
+        raise CommunicationUnavailableError(
+            f"Could not complete ARC communication handshake for {self.service_id!r} "
+            f"after {max_attempts} attempts: {last_error}"
+        ) from last_error
 
     async def activate(self) -> None:
         """Enable event delivery after the service's run task has started."""
@@ -669,6 +731,7 @@ class CommunicationClient:
 
     async def close(self) -> None:
         self._closed = True
+        self._activated = False
         for task in list(self._event_tasks.values()):
             task.cancel()
         if self._event_tasks:
