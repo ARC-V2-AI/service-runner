@@ -645,6 +645,8 @@ class CommunicationClient:
             and not self._reader_task.done()
         ):
             return
+        if self._writer is not None or self._reader_task is not None:
+            await self.close()
 
         last_error: BaseException | None = None
         for attempt in range(1, max_attempts + 1):
